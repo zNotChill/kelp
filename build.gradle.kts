@@ -37,7 +37,6 @@ kotlin {
     sourceSets {
         commonMain.dependencies {
             api("org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0")
-            implementation("me.znotchill.kiwi:core:1.0.1")
 
             compileOnly("io.github.smyrgeorge:sqlx4k:1.13.0")
             compileOnly("io.github.smyrgeorge:sqlx4k-postgres:1.13.0")
@@ -53,7 +52,7 @@ pluginManager.withPlugin("org.jetbrains.kotlin.multiplatform") {
     extensions.configure<MavenPublishBaseExtension> {
         coordinates(
             groupId = "me.znotchill.kelp",
-            artifactId = project.name,
+            artifactId = "core",
             version = rootProject.version.toString()
         )
     }
