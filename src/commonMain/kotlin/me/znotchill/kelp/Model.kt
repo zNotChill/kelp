@@ -76,9 +76,26 @@ open class Model<T>(
         orderBy: Column<*>? = null,
         descending: Boolean = false,
         offset: Long = 0,
+        builder: M.() -> Condition
+    ): T? {
+        return where(
+            db = db,
+            orderBy = orderBy,
+            descending = descending,
+            offset = offset,
+            limit = 1L,
+            builder = builder
+        )?.firstOrNull()
+    }
+
+    suspend fun <M : Model<T>, T> M.where(
+        db: Database,
+        orderBy: Column<*>? = null,
+        descending: Boolean = false,
+        offset: Long = 0,
         limit: Long? = null,
         builder: M.() -> Condition
-    ): List<T> {
+    ): List<T>? {
         val condition = this.builder()
         val (whereSql, params) = condition.render()
 
@@ -106,7 +123,9 @@ open class Model<T>(
 
         val rows = db.driver.fetchAll(statement).getOrThrow()
 
-        return rows.rows.map { row ->
+        return if (rows.rows.isEmpty())
+            emptyList()
+        else rows.rows.map { row ->
             decodeRow(row, db)
         }
     }
