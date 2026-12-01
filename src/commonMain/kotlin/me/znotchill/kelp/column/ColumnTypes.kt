@@ -19,6 +19,10 @@ object ColumnTypes {
         Uuid::class to UUIDColumnType
     )
 
+    fun register(kClass: KClass<*>, type: ColumnType<*>) {
+        registry[kClass] = type
+    }
+
     inline fun <reified V : Any> baseColumnTypeFor(): ColumnType<V> {
         @Suppress("UNCHECKED_CAST")
         return registry.getValue(V::class) as ColumnType<V>

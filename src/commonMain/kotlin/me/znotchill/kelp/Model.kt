@@ -233,6 +233,28 @@ open class Model<T>(
         }
     }
 
+    suspend fun <M : Model<T>, T> M.delete(
+        db: Database,
+        builder: M.() -> Condition
+    ) {
+        val condition = builder()
+        val (whereSql, params) = condition.render()
+
+        var statement = Statement.create(
+            "DELETE FROM $tableName WHERE $whereSql;"
+        )
+
+        params.forEachIndexed { i, value ->
+            statement = statement.bind("p$i", value)
+        }
+
+        db.driver.execute(statement).getOrThrow()
+    }
+
+    suspend fun drop(db: Database) {
+        db.driver.execute(Statement.create(dropStatement())).getOrThrow()
+    }
+
     suspend fun getAll(db: Database): List<T> {
         val statement = Statement.create("SELECT * FROM $tableName;")
         val rows = db.driver.fetchAll(statement).getOrThrow()

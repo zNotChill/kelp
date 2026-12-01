@@ -26,7 +26,7 @@ object UUIDColumnType : ColumnType<Uuid> {
         dialect: Dialect
     ): Any =
         when (dialect) {
-            is PostgresDialect -> value.toString()
+            is PostgresDialect -> value
             is MySqlDialect,
             is SqliteDialect -> value.toByteArray()
             else -> error("UUID is not supported by ${dialect::class.simpleName}")
