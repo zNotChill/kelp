@@ -6,7 +6,10 @@ import kotlinx.serialization.KSerializer
 import me.znotchill.kelp.column.Column
 import me.znotchill.kelp.column.ColumnType
 import me.znotchill.kelp.column.ColumnTypes
+import me.znotchill.kelp.column.ForeignKey
+import me.znotchill.kelp.column.ReferentialAction
 import me.znotchill.kelp.column.nullable
+import me.znotchill.kelp.column.types.BigSerialColumnType
 import me.znotchill.kelp.column.types.EnumColumnType
 import me.znotchill.kelp.column.types.JsonColumnType
 import me.znotchill.kelp.column.types.ListColumnType
@@ -19,7 +22,13 @@ open class Model<T>(
     val tableName: String,
 ) {
     val columns: MutableList<Column<*>> = mutableListOf()
+
     private val extractors: MutableMap<String, (T) -> Any?> = mutableMapOf()
+    val foreignKeys: List<ForeignKey>
+        get() = columns.mapNotNull { it.foreignKey }
+
+    val dependencies: List<Model<*>>
+        get() = foreignKeys.map { it.target.model }.filter { it !== this }.distinct()
 
     init {
         if (tableName.any { !it.isLetterOrDigit() && it != '_' })
@@ -45,31 +54,79 @@ open class Model<T>(
         return column
     }
 
-    fun insertStatement(
-        db: Database,
-        data: T
-    ): Statement {
-        val columnString = columns.map {
-            it.name
-        }.joinToString { it }
-        val valueString = columns.map {
-            ":col_${it.name}"
-        }.joinToString { it }
-
-        var statement = Statement.create(
-            "INSERT INTO $tableName ($columnString) VALUES ($valueString);"
-        )
-
+    private fun bindColumns(statement: Statement, db: Database, data: T): Statement {
+        var s = statement
         for (column in columns) {
             @Suppress("UNCHECKED_CAST")
-            val typedColumn = column as Column<Any?>
-            val rawValue = extractors.getValue(column.name)(data)
-            val dbValue = typedColumn.type.toDatabase(rawValue, db.dialect)
-            statement = statement.bind("col_${column.name}", dbValue)
+            val typed = column as Column<Any?>
+            val raw = extractors.getValue(column.name)(data)
+            s = s.bind("col_${column.name}", typed.type.toDatabase(raw, db.dialect))
+        }
+        return s
+    }
+
+    private fun insertSql(): String {
+        val cols = columns.joinToString(", ") { it.name }
+        val vals = columns.joinToString(", ") { ":col_${it.name}" }
+        return "INSERT INTO $tableName ($cols) VALUES ($vals)"
+    }
+
+    fun insertStatement(db: Database, data: T): Statement =
+        bindColumns(Statement.create("${insertSql()};"), db, data)
+
+    fun upsertStatement(
+        db: Database,
+        data: T,
+        conflict: List<Column<*>> = columns.filter { it.primaryKey },
+        update: List<Column<*>>? = null,
+    ): Statement {
+        require(conflict.isNotEmpty()) {
+            "upsert on '$tableName' needs conflict columns (no primary key defined)"
+        }
+        require(conflict.all { it in columns }) {
+            "conflict columns must belong to '$tableName'"
+        }
+        val updateCols = (update ?: columns).filter { it !in conflict }
+        val sql = "${insertSql()} " +
+                db.dialect.upsertClause(conflict.map { it.name }, updateCols.map { it.name }) + ";"
+        return bindColumns(Statement.create(sql), db, data)
+    }
+
+    suspend fun upsert(
+        db: Database,
+        data: T,
+        conflict: List<Column<*>> = columns.filter { it.primaryKey },
+        update: List<Column<*>>? = null,
+    ): UpsertResult {
+        require(conflict.isNotEmpty()) { "upsert on '$tableName' needs conflict columns" }
+        val updateCols = (update ?: columns).filter { it !in conflict }
+
+        fun valueFor(column: Column<*>, item: T) =
+            extractors.getValue(column.name)(item)
+
+        val where = conflict.joinToString(" AND ") { "${it.name} = :key_${it.name}" }
+        var select = Statement.create("SELECT * FROM $tableName WHERE $where LIMIT 1;")
+        for (c in conflict) {
+            @Suppress("UNCHECKED_CAST")
+            val typed = c as Column<Any?>
+            select = select.bind("key_${c.name}", typed.type.toDatabase(valueFor(c, data), db.dialect))
+        }
+        val existing = db.driver.fetchAll(select).getOrThrow().rows
+            .firstOrNull()
+            ?.let { decodeRow(it, db) }
+
+        val result = when {
+            existing == null -> UpsertResult.INSERTED
+            updateCols.any {
+                valueFor(it, existing) != valueFor(it, data)
+            } -> UpsertResult.UPDATED
+            else -> return UpsertResult.UNCHANGED
         }
 
-        return statement
+        db.driver.execute(upsertStatement(db, data, conflict, update)).getOrThrow()
+        return result
     }
+
 
     suspend fun <M : Model<T>, T> M.where(
         db: Database,
@@ -215,6 +272,9 @@ open class Model<T>(
         )
     }
 
+    fun Model<T>.bigSerial(name: String, extractor: (T) -> Long): Column<Long> =
+        registerColumn(name, BigSerialColumnType, nullable = false, extractor)
+
     suspend fun recent(
         db: Database,
         column: Column<*>,
@@ -278,14 +338,28 @@ open class Model<T>(
     }
 
     fun createStatement(db: Database): String = buildString {
-        append("CREATE TABLE ")
-        append(tableName)
-        append(" (")
+        val parts = mutableListOf<String>()
+        columns.mapTo(parts) { it.statement(db) }
 
-        columns.joinTo(this, separator = ", ") { column ->
-            column.statement(db)
+        val pks = columns.filter { it.primaryKey }
+        if (pks.isNotEmpty()) {
+            parts += "PRIMARY KEY (${pks.joinToString(", ") { it.name }})"
         }
 
+        for (fk in foreignKeys) {
+            require(fk.target.model.columns.contains(fk.target)) {
+                "Foreign key ${fk.column.name} points at a column not registered on ${fk.target.model.tableName}"
+            }
+            if (fk.onDelete == ReferentialAction.SET_NULL || fk.onUpdate == ReferentialAction.SET_NULL) {
+                require(fk.column.nullable) {
+                    "Column '${fk.column.name}' uses SET NULL but is not nullable"
+                }
+            }
+            parts += fk.statement()
+        }
+
+        append("CREATE TABLE $tableName (")
+        append(parts.joinToString(", "))
         append(")")
     }
 
@@ -304,8 +378,27 @@ open class Model<T>(
         return rows.rows.map { it.get("name").asString().lowercase() }.toSet()
     }
 
-    fun addColumnStatement(db: Database, column: Column<*>): String =
-        "ALTER TABLE $tableName ADD COLUMN ${column.statement(db)};"
+    fun addColumnStatement(db: Database, column: Column<*>): String = buildString {
+        append("ALTER TABLE $tableName ADD COLUMN ${column.statement(db)}")
+        column.foreignKey?.let { append(" ${it.referencesClause()}") }
+        append(";")
+    }
+
+    fun sortByDependencies(models: List<Model<*>>): List<Model<*>> {
+        val sorted = LinkedHashSet<Model<*>>()
+        val visiting = mutableSetOf<Model<*>>()
+
+        fun visit(m: Model<*>) {
+            if (m in sorted) return
+            check(visiting.add(m)) { "Circular foreign key dependency involving '${m.tableName}'" }
+            m.dependencies.forEach(::visit)
+            visiting.remove(m)
+            sorted.add(m)
+        }
+
+        models.forEach(::visit)
+        return sorted.toList()
+    }
 
     suspend fun migrate(db: Database): MigrationResult {
         val existing = existingColumnNames(db)
@@ -333,5 +426,6 @@ open class Model<T>(
     }
 
     suspend fun Database.migrate(vararg models: Model<*>): List<MigrationResult> =
-        models.map { it.migrate(this) }
+        sortByDependencies(models.toList()).map { it.migrate(this) }
+
 }

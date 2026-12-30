@@ -8,7 +8,8 @@ open class Column<T>(
     val name: String,
     val type: ColumnType<T>,
     var nullable: Boolean = false,
-    var primaryKey: Boolean = false
+    var primaryKey: Boolean = false,
+    var foreignKey: ForeignKey? = null,
 ) {
     fun nullable(): Column<T?> {
         nullable = true
@@ -19,6 +20,15 @@ open class Column<T>(
 
     fun primaryKey(): Column<T> {
         primaryKey = true
+        return this
+    }
+
+    fun references(
+        target: Column<*>,
+        onDelete: ReferentialAction = ReferentialAction.NO_ACTION,
+        onUpdate: ReferentialAction = ReferentialAction.NO_ACTION,
+    ): Column<T> {
+        foreignKey = ForeignKey(this, target, onDelete, onUpdate)
         return this
     }
 
